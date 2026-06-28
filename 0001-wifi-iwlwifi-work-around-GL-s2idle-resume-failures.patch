@@ -1,0 +1,228 @@
+From c15328b6bb00df8be1ce87ba74d29c350a2a53bd Mon Sep 17 00:00:00 2001
+From: QueryVS <ahmetnuman9824@gmail.com>
+Date: Sun, 28 Jun 2026 19:18:07 +0300
+Subject: [PATCH] wifi: iwlwifi: work around GL s2idle resume failures
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+  BE200/GL devices may fail to recover after s2idle when the driver uses
+  the WoWLAN or no-WoWLAN D3 suspend paths. The failure is reported with
+  ADVANCED_SYSASSERT, firmware reset ACK timeouts, and MMIO/register reads
+  returning 0xffffffff after resume.
+
+  Avoid those suspend paths for GL devices by forcing a full firmware
+  stop/start across suspend, and disable PCI D3cold during probe. This
+  trades WoWLAN/D3 retention and D3cold power savings for reliable resume
+  on affected systems.
+
+  Link: https://bugzilla.kernel.org/show_bug.cgi?id=221695
+  Signed-off-by: Ahmet Numan Coşkun <ahmetnuman9824@gmail.com>
+
+Signed-off-by: QueryVS <ahmetnuman9824@gmail.com>
+---
+ .../intel/iwlwifi-be200-s2idle-221695.rst     | 123 ++++++++++++++++++
+ .../net/wireless/intel/iwlwifi/mld/mac80211.c |  27 +++-
+ drivers/net/wireless/intel/iwlwifi/pcie/drv.c |   5 +
+ 3 files changed, 151 insertions(+), 4 deletions(-)
+ create mode 100644 Documentation/networking/device_drivers/wifi/intel/iwlwifi-be200-s2idle-221695.rst
+
+diff --git a/Documentation/networking/device_drivers/wifi/intel/iwlwifi-be200-s2idle-221695.rst b/Documentation/networking/device_drivers/wifi/intel/iwlwifi-be200-s2idle-221695.rst
+new file mode 100644
+index 000000000000..1b88405c0c44
+--- /dev/null
++++ b/Documentation/networking/device_drivers/wifi/intel/iwlwifi-be200-s2idle-221695.rst
+@@ -0,0 +1,123 @@
++.. SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++
++Intel BE200 s2idle resume failure, Bugzilla 221695
++==================================================
++
++Context
++-------
++
++Bugzilla report:
++https://bugzilla.kernel.org/show_bug.cgi?id=221695
++
++The report was filed on 2026-06-27 for an HP OMEN MAX 16-ah0xxx with an
++Intel Wi-Fi 7 BE200 adapter.  The adapter is PCI ID 8086:272b and is
++detected by iwlwifi as a GL device using firmware
++``101.6e695a70.0 gl-c0-fm-c0-c101.ucode``.
++
++The reproducer is a normal s2idle suspend/resume cycle while connected to
++Wi-Fi.  After resume the adapter does not recover, and unloading/reloading
++``iwlmld``/``iwlwifi`` is not enough to restore service.  A full reboot is
++required.
++
++Failure signature
++-----------------
++
++The attached kernel log shows the failure immediately after resume:
++
++* ``ADVANCED_SYSASSERT``
++* ``timeout waiting for FW reset ACK``
++* repeated error dumps with register values reported as ``0xffffffff``
++* ``Function Scratch status`` also reported as ``0xffffffff``
++
++The reset ACK timeout line includes ``inta_hw=0xffffffff``.  Since a PCIe
++MMIO read returning all ones normally means the device is inaccessible, the
++failure looks broader than a firmware-only assert.  The driver continues
++through firmware error handling while the device is not reliably reachable.
++
++Affected code path
++------------------
++
++The failing system uses ``op_mode iwlmld``.  In the no-WoWLAN suspend path,
++``iwl_mld_mac80211_stop()`` calls ``iwl_mld_no_wowlan_suspend()`` when
++``suspend`` is true.  That flow programs D3 and leaves the firmware alive so
++resume can use ``iwl_mld_no_wowlan_resume()`` instead of doing a full
++firmware restart.
++
++On this GL/BE200 platform, that optimized D3 resume path appears to leave
++the device in a state where MMIO reads return ``0xffffffff`` and firmware
++reset recovery loops.
++
++Implemented mitigation
++----------------------
++
++The first attempt only changed ``iwl_mld_mac80211_stop()`` so that GL devices
++skipped the no-WoWLAN D3 suspend optimization.  That did not fix the failing
++system, most likely because the connected suspend case entered the WoWLAN
++``iwl_mld_suspend()`` path first.
++
++The current local patch therefore disables D3 suspend more broadly for GL
++devices:
++
++* ``iwl_mld_suspend()`` returns ``1`` for GL devices before programming
++  WoWLAN D3 state, so mac80211 falls back to the no-WoWLAN suspend/stop flow
++* ``iwl_mld_mac80211_stop()`` stops the firmware for GL devices instead of
++  calling ``iwl_mld_no_wowlan_suspend()``
++* non-GL devices still use the existing WoWLAN and no-WoWLAN D3 paths
++* PCI D3cold is disabled during iwlwifi probe for GL devices, because the
++  observed all-ones MMIO reads indicate that the endpoint may not be returning
++  cleanly from platform power removal
++
++Stopping the firmware before s2idle forces resume to go through the normal
++firmware start path instead of the failing no-WoWLAN D3 resume path.  Disabling
++D3cold separately keeps the PCIe endpoint from entering the deepest device
++power state during suspend.
++
++Tradeoff
++--------
++
++This is a conservative workaround, not a proven root-cause fix.  It disables
++WoWLAN-style D3 retention and PCI D3cold for GL devices, so it may cost wake
++features, resume latency, and power behavior because the firmware is restarted
++instead of kept alive in D3 and the PCI function cannot enter D3cold.  The
++upside is that it avoids the paths most likely to produce inaccessible-device
++reads and repeated firmware reset failures.
++
++Validation
++----------
++
++The changed objects compile with an out-of-tree build directory:
++
++``make O=/tmp/kbuild-linux-7.1.2 drivers/net/wireless/intel/iwlwifi/mld/mac80211.o``
++
++``make O=/tmp/kbuild-linux-7.1.2 drivers/net/wireless/intel/iwlwifi/mld/d3.o``
++
++After broadening the mitigation to also reject GL WoWLAN D3 suspend, the
++changed ``mac80211.o`` object was also rebuilt with the current in-tree build
++state:
++
++``make drivers/net/wireless/intel/iwlwifi/mld/mac80211.o``
++
++The broadened mitigation logs visible ``IWL_INFO`` messages when it is active:
++
++* ``D3cold disabled on GL devices``
++* ``WoWLAN D3 disabled on GL devices``
++* ``no wowlan D3 disabled on GL devices``
++
++A full module link was not completed in this tree because the out-of-tree
++build did not have a matching ``Module.symvers`` and modpost reported many
++unresolved core kernel symbols.  The compile stage for the touched source
++files succeeded.
++
++Possible follow-up fixes
++------------------------
++
++Better upstreamable fixes may be:
++
++* detect ``0xffffffff`` MMIO reads during D3 resume and immediately fall
++  back to full firmware restart
++* treat ``inta_hw == 0xffffffff`` in the reset ACK path as device
++  inaccessible, not as a valid reset-done interrupt state
++* recover inside ``iwl_mld_no_wowlan_resume()`` by stopping and restarting
++  firmware on D3 notification or handshake failure
++* add a narrower platform or PCI power-management quirk if testing proves
++  the issue is specific to HP OMEN MAX firmware or a D3cold/ASPM interaction
+diff --git a/drivers/net/wireless/intel/iwlwifi/mld/mac80211.c b/drivers/net/wireless/intel/iwlwifi/mld/mac80211.c
+index 17286b3341c0..2f67740171de 100644
+--- a/drivers/net/wireless/intel/iwlwifi/mld/mac80211.c
++++ b/drivers/net/wireless/intel/iwlwifi/mld/mac80211.c
+@@ -622,16 +622,29 @@ static
+ void iwl_mld_mac80211_stop(struct ieee80211_hw *hw, bool suspend)
+ {
+ 	struct iwl_mld *mld = IWL_MAC80211_GET_MLD(hw);
++	bool stop_fw = !suspend;
+ 
+ 	lockdep_assert_wiphy(mld->wiphy);
+ 
+ 	wiphy_work_cancel(mld->wiphy, &mld->add_txqs_wk);
+ 
+-	/* if the suspend flow fails the fw is in error. Stop it here, and it
+-	 * will be started upon wakeup
++	if (IS_ENABLED(CONFIG_PM_SLEEP) && suspend) {
++		/* Fall back to a full firmware restart after resume on
++		 * GL devices.
++		 */
++		if (CSR_HW_REV_TYPE(mld->trans->info.hw_rev) ==
++		    IWL_CFG_MAC_TYPE_GL) {
++			IWL_INFO(mld, "no wowlan D3 disabled on GL devices\n");
++			stop_fw = true;
++		} else if (iwl_mld_no_wowlan_suspend(mld)) {
++			stop_fw = true;
++		}
++	}
++
++	/* If the suspend flow fails the FW is in error. Stop it here,
++	 * and it will be started upon wakeup.
+ 	 */
+-	if (!suspend ||
+-	    (IS_ENABLED(CONFIG_PM_SLEEP) && iwl_mld_no_wowlan_suspend(mld)))
++	if (stop_fw)
+ 		iwl_mld_stop_fw(mld);
+ 
+ 	/* Clear in_hw_restart flag when stopping the hw, as mac80211 won't
+@@ -2138,6 +2151,12 @@ iwl_mld_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan)
+ 	struct iwl_mld *mld = IWL_MAC80211_GET_MLD(hw);
+ 	int ret;
+ 
++	if (CSR_HW_REV_TYPE(mld->trans->info.hw_rev) ==
++	    IWL_CFG_MAC_TYPE_GL) {
++		IWL_INFO(mld, "WoWLAN D3 disabled on GL devices\n");
++		return 1;
++	}
++
+ 	iwl_fw_runtime_suspend(&mld->fwrt);
+ 
+ 	ret = iwl_mld_wowlan_suspend(mld, wowlan);
+diff --git a/drivers/net/wireless/intel/iwlwifi/pcie/drv.c b/drivers/net/wireless/intel/iwlwifi/pcie/drv.c
+index 7a7b10152e5a..9a0753198921 100644
+--- a/drivers/net/wireless/intel/iwlwifi/pcie/drv.c
++++ b/drivers/net/wireless/intel/iwlwifi/pcie/drv.c
+@@ -1165,6 +1165,11 @@ static int iwl_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 	if (ret)
+ 		return ret;
+ 
++	if (mac_cfg == &iwl_gl_mac_cfg) {
++		pci_d3cold_disable(pdev);
++		dev_info(&pdev->dev, "D3cold disabled on GL devices\n");
++	}
++
+ 	pci_set_master(pdev);
+ 
+ 	ret = pcim_request_all_regions(pdev, DRV_NAME);
+-- 
+2.54.0
+
